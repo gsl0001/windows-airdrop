@@ -30,11 +30,11 @@ static const char *rate_name(unsigned code, char *buf, size_t len) {
 }
 
 // Realtek vendor register access on the default control pipe (no interface claim needed).
-static bool reg_read(libusb_device_handle *h, uint16_t addr, void *out, uint16_t len) {
-    return libusb_control_transfer(h, 0xc0, 5, addr, 0, (unsigned char *)out, len, 500) == len;
+static bool reg_read(libusb_device_handle *h, uint16_t addr, void *out, uint16_t len, unsigned timeout_ms = 500) {
+    return libusb_control_transfer(h, 0xc0, 5, addr, 0, (unsigned char *)out, len, timeout_ms) == len;
 }
-static bool reg_write(libusb_device_handle *h, uint16_t addr, uint32_t value, uint16_t len) {
-    return libusb_control_transfer(h, 0x40, 5, addr, 0, (unsigned char *)&value, len, 500) == len;
+static bool reg_write(libusb_device_handle *h, uint16_t addr, uint32_t value, uint16_t len, unsigned timeout_ms = 500) {
+    return libusb_control_transfer(h, 0x40, 5, addr, 0, (unsigned char *)&value, len, timeout_ms) == len;
 }
 
 // The 8822BU powers up as a USB 2.0 device even in a USB 3 port; the vendor driver and
@@ -349,8 +349,10 @@ int main(int argc, char **argv) {
                 // REG_RXERR_RPT type 15: frames the chip received but dropped because its receive
                 // FIFO was full (USB not draining fast enough). 0 in every run of 2026-12-11 at
                 // USB 2, two-stream 80 MHz included.
+                // Short timeouts: this runs in the request loop, and a slow device must not
+                // hold up the link's RX polling for a statistic.
                 uint32_t rx_full = 0;
-                if (usb_handle && reg_write(usb_handle, 0x0664, 15u << 28, 4) && reg_read(usb_handle, 0x0664, &rx_full, 4)) {
+                if (usb_handle && reg_write(usb_handle, 0x0664, 15u << 28, 4, 20) && reg_read(usb_handle, 0x0664, &rx_full, 4, 20)) {
                     rx_full &= 0xfffff;
                     fprintf(stderr, "rx fifo: full_drop=%u total=%u\n", (rx_full - rx_full_last) & 0xfffff, rx_full);
                     rx_full_last = rx_full;
