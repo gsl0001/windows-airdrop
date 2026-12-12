@@ -41,9 +41,9 @@ struct awdl_sched {
 	unsigned addba_answered; /* ADDBA Requests answered, including explicit declines */
 	bool rx_aggregation; /* experimental: enable only for traced throughput comparisons */
 	bool listen_only; /* awdl_link --listen: never transmit, not even ADDBA responses */
-	/* Opt-in: while a peer is sending us bulk data, hop to its Wi-Fi channel (36) in the
-	 * slots its sequence gives to that channel instead of waiting on ours. `following`
-	 * is the current state; the radio must not be pinned (pipe_radio.fixed_channel = 0). */
+	/* While a peer is sending us unicast, hop to its Wi-Fi channel (36) in the slots its
+	 * sequence gives to that channel instead of waiting on ours. `following` is the
+	 * current state; the radio must not be pinned (pipe_radio.fixed_channel = 0). */
 	unsigned follow;
 	bool following;
 	struct ether_addr follow_peer; /* last peer that sent us any IPv6 unicast */
@@ -51,7 +51,7 @@ struct awdl_sched {
 	unsigned chan_switches, chan_switch_failed;
 	uint64_t chan_switch_us, chan_switch_max_us;
 	unsigned tx_burst; /* most queued unicasts sent per tick; 0 or 1 = one */
-	unsigned rx_streams; /* opt-in 2: advertise two receive streams (HT MCS8-15, VHT 2SS) */
+	unsigned rx_streams; /* 2: advertise two receive streams (HT MCS8-15, VHT 2SS) */
 	bool vht80; /* advertise VHT capabilities; set from the bridge's confirmed 80 MHz tune */
 	struct ba_reorder ba; /* receive reordering for the accepted Block Ack session */
 	struct ether_addr ba_peer;

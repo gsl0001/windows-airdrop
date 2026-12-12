@@ -223,8 +223,8 @@ static void send_multicast(struct awdl_sched *s, uint64_t now) {
 /* A phone associated to a Wi-Fi network on channel 36 gives our channel only about 7 of
  * 16 slots during a transfer and spends most of the rest on 36, where it still accepts
  * AWDL (its sequence says so). Measured 2026-12-11: the same 107.5 MB file took ~16 s
- * with the phone on Wi-Fi and 5.65 s with its Wi-Fi off. While that phone is the bulk
- * sender, take its sequence: its channel-36 slots as they are, our channel everywhere
+ * with the phone on Wi-Fi and 5.65 s with its Wi-Fi off. While that phone is sending us
+ * unicast, take its sequence: its channel-36 slots as they are, our channel everywhere
  * else, so awdl's per-slot switch moves the radio with it. Returns true while following. */
 static bool awdl_follow_sender(struct awdl_sched *state, uint64_t now) {
 	struct awdl_state *awdl = &state->awdl_state;
@@ -831,13 +831,17 @@ static int process_frame(struct awdl_sched *s, const uint8_t *frame, int len) {
 				/* Any unicast to us (the TLS handshake, /Discover, /Ask) starts following
 				 * at once, so the upload does not spend its first second at half airtime
 				 * waiting for the 1 Hz peer tick. */
-				bool start = s->follow && !s->following &&
-				             (!s->follow_peer_seen || seen - s->follow_peer_seen > 1000000 ||
-				              memcmp(&s->follow_peer, eth + 6, 6));
-				memcpy(&s->follow_peer, eth + 6, 6);
-				s->follow_peer_seen = seen;
-				if (start)
-					awdl_follow_sender(s, seen);
+				bool same = !memcmp(&s->follow_peer, eth + 6, 6);
+				bool stale = !s->follow_peer_seen || seen - s->follow_peer_seen > 1000000;
+				/* A second peer's occasional unicast must not pull the radio away from
+				 * the one we are following; it takes over once that one goes quiet. */
+				if (same || stale || !s->following) {
+					bool start = s->follow && !s->following && (stale || !same);
+					memcpy(&s->follow_peer, eth + 6, 6);
+					s->follow_peer_seen = seen;
+					if (start)
+						awdl_follow_sender(s, seen);
+				}
 			}
 		}
 		if (result == RX_OK && s->deliver)

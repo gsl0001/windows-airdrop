@@ -39,8 +39,7 @@ static bool reg_write(libusb_device_handle *h, uint16_t addr, uint32_t value, ui
 
 // The 8822BU powers up as a USB 2.0 device even in a USB 3 port; the vendor driver and
 // Linux rtw88 (rtw_usb_switch_mode_new) switch it with this REG_PAD_CTRL2 sequence, after
-// which it drops off the bus and comes back at SuperSpeed. At 480 Mbit/s the chip's 24 KB
-// receive FIFO cannot be drained as fast as an 80 MHz VHT burst (390 Mbit/s) fills it.
+// which it drops off the bus and comes back at SuperSpeed.
 // Returns true when the switch was started and the device is about to re-enumerate. The
 // mode field stays at U3 afterwards, so a USB 2 port is tried once per power-up only.
 // Opt-in (--usb3), measured 2026-12-11 on a T3U: the SuperSpeed link raised the receiver's
@@ -61,21 +60,6 @@ static bool start_usb3_switch(libusb_device_handle *h) {
     Sleep(1);
     if (reg_read(h, 0x00c4, &pad, 4)) reg_write(h, 0x00c4, pad | 0x00020000u, 4); // BIT_NO_PDN_CHIPOFF_V1; may already be gone
     return true;
-}
-
-// Experiment knob shared with the link: edcca_off=1 in %LOCALAPPDATA%\PulseIt\tune.txt.
-// Returns -1 when the file or key is absent.
-static int tune_value(const char *key) {
-    char path[MAX_PATH];
-    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", path, sizeof path);
-    if (!n || n > sizeof path - 24) return -1;
-    strcat(path, "\\PulseIt\\tune.txt");
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    char k[32]; unsigned v; int found = -1;
-    while (fscanf(f, " %31[a-z_]=%u", k, &v) == 2) if (!strcmp(k, key)) found = (int)v;
-    fclose(f);
-    return found;
 }
 
 static const char *usb_speed_name(int speed) {
@@ -171,10 +155,11 @@ int main(int argc, char **argv) {
                 if (!handle) throw std::runtime_error("no T3U 2357:012d on WinUSB");
                 int speed = libusb_get_device_speed(libusb_get_device(handle));
                 // USB 3 PHY parameter for the D-cut 8822B (rtw88 usb3_param_8822b: PHY register
-                // 0x01 = 0xA841), written on every start as rtw88's probe does. Without it the
-                // SuperSpeed link dropped off the bus seconds after reception began (2026-12-11).
+                // 0x01 = 0xA841), written before the switch as rtw88's probe does. Only while
+                // still at USB 2: writing it to a live SuperSpeed link dropped the device off
+                // the bus (2026-12-11).
                 uint32_t sys_cfg1 = 0;
-                if (usb3 && reg_read(handle, 0x00f0, &sys_cfg1, 4) && ((sys_cfg1 >> 12) & 0xf) == 3) {
+                if (usb3 && speed == LIBUSB_SPEED_HIGH && reg_read(handle, 0x00f0, &sys_cfg1, 4) && ((sys_cfg1 >> 12) & 0xf) == 3) {
                     reg_write(handle, 0xff0d, 0x41, 1);
                     reg_write(handle, 0xff0e, 0xa8, 1);
                     reg_write(handle, 0xff0c, 0x81, 1);
@@ -265,6 +250,9 @@ int main(int argc, char **argv) {
                                     rx_link.last_seq = seq; rx_link.have_seq = true;
                                     if (!seq_started) { seq_started = true; seq_hi = seq; seq_span = 0; memset(seq_seen, 0, sizeof seq_seen); }
                                     unsigned ahead = (seq - seq_hi) & 0xfff;
+                                    // A jump of more than the window is a new session or sender,
+                                    // not hundreds of lost frames: start over.
+                                    if (ahead > 512 && ahead < 2048) { seq_hi = seq; seq_span = 0; memset(seq_seen, 0, sizeof seq_seen); ahead = 0; }
                                     if (ahead && ahead < 2048) {
                                         for (unsigned k = 1; k <= ahead; k++) {
                                             unsigned leaving = (seq_hi + k - 512) & 0xfff;
@@ -358,39 +346,9 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "metrics tick_ms=%llu RX=%lu queue=%zu queue_dropped=%lu TX_submitted=%lu TX_failed=%lu unicast_ok=%u unicast_drop=%u retries=%llu tx_usb_us=%llu max_tx_usb_us=%llu\n",
                     (unsigned long long)GetTickCount64(), rx_count, depth, lost, tx_ok, tx_failed,
                     unicast_ok.load(), unicast_drop.load(), unicast_retries.load(), tx_us, max_tx_us);
-                // Energy-detect carrier sense (REG_TX_PTCL_CTRL 0x520 bit 15 = off). Tuned to
-                // 80 MHz, energy anywhere in the block can hold our 20 MHz frames back; the
-                // preamble carrier sense (bit 14) is left alone.
-                uint16_t ptcl = 0;
-                int want = tune_value("edcca_off");
-                if (usb_handle && reg_read(usb_handle, 0x0520, &ptcl, 2)) {
-                    bool off = ptcl & 0x8000;
-                    if (want >= 0 && (want != 0) != off) {
-                        reg_write(usb_handle, 0x0520, want ? (ptcl | 0x8000) : (ptcl & 0x7fff), 2);
-                        reg_read(usb_handle, 0x0520, &ptcl, 2);
-                    }
-                    fprintf(stderr, "cca gates: reg520=0x%04x edcca_off=%d primary_off=%d\n", ptcl, !!(ptcl & 0x8000), !!(ptcl & 0x4000));
-                }
-                // Chip state beside the transmit timing above: during the unexplained stall
-                // episodes (USB sends and register reads taking 50-120 ms) this shows whether
-                // power, clock, MAC enable, TX pause or firmware state differ from a good window.
-                if (usb_handle) {
-                    static const uint16_t snap[] = {0x0004, 0x0008, 0x0080, 0x0100, 0x0522, 0x0550, 0x01c4, 0x0420, 0x0284, 0x0288};
-                    fprintf(stderr, "chip regs:");
-                    unsigned long long worst = 0, total = 0;
-                    for (uint16_t a : snap) {
-                        uint32_t v = 0;
-                        auto t0 = std::chrono::steady_clock::now();
-                        bool ok = reg_read(usb_handle, a, &v, 4);
-                        auto us = (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-                        total += us; worst = std::max(worst, us);
-                        if (ok) fprintf(stderr, " %04x=%08x", a, v); else fprintf(stderr, " %04x=FAIL", a);
-                    }
-                    fprintf(stderr, " read_avg_us=%llu read_max_us=%llu\n", total / (sizeof snap / sizeof snap[0]), worst);
-                }
                 // REG_RXERR_RPT type 15: frames the chip received but dropped because its receive
-                // FIFO was full (USB not draining fast enough). Under Block Ack those can already
-                // be acknowledged on air, so the sender never retransmits them and TCP sees loss.
+                // FIFO was full (USB not draining fast enough). 0 in every run of 2026-12-11 at
+                // USB 2, two-stream 80 MHz included.
                 uint32_t rx_full = 0;
                 if (usb_handle && reg_write(usb_handle, 0x0664, 15u << 28, 4) && reg_read(usb_handle, 0x0664, &rx_full, 4)) {
                     rx_full &= 0xfffff;

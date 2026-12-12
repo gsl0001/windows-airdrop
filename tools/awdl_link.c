@@ -23,7 +23,7 @@ struct network_context {
 /* Experiment knobs re-read every metrics tick from %LOCALAPPDATA%\PulseIt\tune.txt
  * (key=value lines: ack_merge_limit, tx_burst, rx_streams, follow), so a setting can change
  * between two transfers without restarting the radio. Absent file: nothing changes. */
-static void read_tuning(struct awdl_sched *s, struct pipe_radio *r, int fixed) {
+static void read_tuning(struct awdl_sched *s) {
     char path[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", path, sizeof path);
     if (!n || n > sizeof path - 24) return;
@@ -41,8 +41,6 @@ static void read_tuning(struct awdl_sched *s, struct pipe_radio *r, int fixed) {
         printf("tune: %s=%u\n", key, v);
     }
     fclose(f);
-    /* Following moves the radio per slot; without it --fixed keeps the radio pinned. */
-    r->fixed_channel = fixed && !s->follow;
 }
 
 static void bulk_report(struct network_context *net, uint64_t now) {
@@ -306,7 +304,7 @@ int main(int argc, char **argv) {
             if (to) {
                 r.fixed_channel = 0; /* the only sanctioned move of the fixed channel */
                 int moved = pipe_radio_backend.set_channel(&r, to) == 0;
-                r.fixed_channel = 1;
+                r.fixed_channel = !s.follow;
                 if (r.pipe == INVALID_HANDLE_VALUE) { failed = 1; break; }
                 if (moved) {
                     printf("channel %s %u -> %u (peer slots: 149=%d 36=%d, peers=%d)\n",
@@ -338,7 +336,10 @@ int main(int argc, char **argv) {
         if (s.unicast_count > queue_peak) queue_peak = s.unicast_count;
         if (clock_time_us() >= metrics_at) {
             bulk_report(&net, clock_time_us());
-            if (!listen) read_tuning(&s, &r, fixed);
+            if (!listen) read_tuning(&s);
+            /* Following moves the radio per slot; without it --fixed keeps the radio pinned.
+             * Pin again only once the radio is back home, or the return hop is refused. */
+            r.fixed_channel = fixed && !s.follow && !s.following && r.channel == matcher.current;
             printf("metrics tick_ms=%llu loops=%u loop_us=%llu max_loop_us=%llu tx_due_late_us=%llu queue=%u queue_peak=%u tx_unicast=%u rx=%u acks_merged=%u\n",
                 (unsigned long long)GetTickCount64(), loops, (unsigned long long)loop_us,
                 (unsigned long long)max_loop_us, (unsigned long long)tx_late_us,
