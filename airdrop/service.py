@@ -509,6 +509,10 @@ def serve_locked(args, destination):
 
 
 if __name__ == '__main__':
+    # Keep receiving on time when another job has every core busy (a video render did,
+    # 2026-12-11); the radio helpers raise their own priority for the same reason.
+    if os.name == 'nt':
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00008000)  # ABOVE_NORMAL
     parser = argparse.ArgumentParser()
     parser.add_argument('--address', required=True)
     parser.add_argument('--ifindex', type=int, required=True)

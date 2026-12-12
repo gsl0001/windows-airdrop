@@ -16,7 +16,43 @@ struct network_context {
     uint8_t mac[6];
     unsigned delivered, queued, dropped, write_errors, neighbor_errors;
     int failed;
+    /* One incoming bulk run (large frames less than 500 ms apart), for an exact rate. */
+    uint64_t bulk_first, bulk_last, bulk_bytes;
 };
+
+/* Experiment knobs re-read every metrics tick from %LOCALAPPDATA%\PulseIt\tune.txt
+ * (key=value lines: ack_merge_limit, tx_burst, rx_streams, follow), so a setting can change
+ * between two transfers without restarting the radio. Absent file: nothing changes. */
+static void read_tuning(struct awdl_sched *s, struct pipe_radio *r, int fixed) {
+    char path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", path, sizeof path);
+    if (!n || n > sizeof path - 24) return;
+    strcat(path, "\\PulseIt\\tune.txt");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char key[32]; unsigned v;
+    while (fscanf(f, " %31[a-z_]=%u", key, &v) == 2) {
+        unsigned *target = !strcmp(key, "ack_merge_limit") ? &s->ack_merge_limit :
+                           !strcmp(key, "tx_burst") ? &s->tx_burst :
+                           !strcmp(key, "rx_streams") ? &s->rx_streams :
+                           !strcmp(key, "follow") ? &s->follow : NULL;
+        if (!target || v > 64 || (target == &s->rx_streams && v != 1 && v != 2) || *target == v) continue;
+        *target = v;
+        printf("tune: %s=%u\n", key, v);
+    }
+    fclose(f);
+    /* Following moves the radio per slot; without it --fixed keeps the radio pinned. */
+    r->fixed_channel = fixed && !s->follow;
+}
+
+static void bulk_report(struct network_context *net, uint64_t now) {
+    if (!net->bulk_bytes || now - net->bulk_last < 1000000) return;
+    uint64_t us = net->bulk_last - net->bulk_first;
+    if (net->bulk_bytes >= 1000000 && us)
+        printf("bulk run: bytes=%llu ms=%llu rate=%.2f MB/s\n", (unsigned long long)net->bulk_bytes,
+            (unsigned long long)(us / 1000), net->bulk_bytes / 1e6 / (us / 1e6));
+    net->bulk_bytes = 0;
+}
 
 /* Only IPv6 addressed to us or to IPv6 multicast reaches Windows; OWL sends IPv6 only too. */
 static int wanted(const struct network_context *net, const uint8_t *frame, int len) {
@@ -29,7 +65,20 @@ static void deliver(void *ctx, const uint8_t *frame, int len) {
     if (!wanted(net, frame, len)) net->dropped++;
     /* One rejected frame (e.g. oversized) must not end the session. */
     else if (awdl_netif_write(net->nif, frame, len) < 0) net->write_errors++;
-    else net->delivered++;
+    else {
+        net->delivered++;
+        if (len > 1000) {
+            uint64_t now = clock_time_us();
+            if (!net->bulk_bytes || now - net->bulk_last > 500000) { bulk_report(net, now + 1000000); net->bulk_first = now; net->bulk_bytes = 0; }
+            /* 85 MB on the wire is an 80 MB file plus TCP/IP/TLS overhead (the 107.5 MB test
+             * file measures 114.1 MB here), so this line times "the first 80 MB". */
+            if (net->bulk_bytes < 85000000 && net->bulk_bytes + len >= 85000000) {
+                printf("bulk mark: first 80 MB of file data after %llu ms\n", (unsigned long long)((now - net->bulk_first) / 1000));
+                fflush(stdout);
+            }
+            net->bulk_last = now; net->bulk_bytes += len;
+        }
+    }
 }
 
 /* Peer names come from the air: keep them on one printable line. */
@@ -70,7 +119,7 @@ static void peer_removed(struct awdl_peer *peer, void *ctx) {
 
 
 int main(int argc, char **argv) {
-    int probe = 0, listen = 0, fixed = 0, match = 0, rx_aggregation = 1, ack_merge = 1;
+    int probe = 0, listen = 0, fixed = 0, match = 0, rx_aggregation = 1, ack_merge = 1, tx_burst = 4, rx_streams = 2, follow = 1;
     unsigned service_port = 0;
     /* Unicast data rate. While receiving, almost every unicast is a TCP ACK; at 12 Mbit/s
      * they took most of the phone's on-channel airtime. 54 cut an 80 MB receive from
@@ -87,6 +136,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--rx-aggregation")) rx_aggregation = 1; /* the default; kept for old callers */
         else if (!strcmp(argv[i], "--no-rx-aggregation")) rx_aggregation = 0;
         else if (!strcmp(argv[i], "--no-ack-merge")) ack_merge = 0;
+        else if (!strcmp(argv[i], "--tx-burst")) tx_burst = 4; /* the default */
+        else if (!strcmp(argv[i], "--no-tx-burst")) tx_burst = 0;
+        else if (!strcmp(argv[i], "--rx-streams-2")) rx_streams = 2; /* the default */
+        else if (!strcmp(argv[i], "--rx-streams-1")) rx_streams = 1;
+        else if (!strcmp(argv[i], "--no-follow")) follow = 0;
         else if (!strcmp(argv[i], "--data-rate") && i + 1 < argc) {
             const char *rate = argv[++i];
             char *rend;
@@ -154,8 +208,20 @@ int main(int argc, char **argv) {
      * receive from ~20-25 s to ~14-18 s (2026-10-21); unbounded merging was
      * slower, because the sender's TCP is clocked by ACKs. */
     s.ack_merge = ack_merge && !listen;
-    s.ack_merge_limit = 1;
-    printf("rx_aggregation=%d\n", rx_aggregation);
+    /* 2026-12-11, 107.5 MB file, phone on Wi-Fi channel 36, adapter on a quiet USB 2 port:
+     * limit 1 took 20.9 s, limit 3 16.3 s, bursts at limit 6 ran 7-7.9 MB/s, and limits 12
+     * and unbounded fell back to 4.4-5.3 MB/s. With burst 4, limit 4 and two receive
+     * streams the same file took 5.65 s (19.0 MB/s) once the phone was off Wi-Fi, i.e.
+     * on our channel in every slot. */
+    s.ack_merge_limit = 4;
+    s.tx_burst = listen ? 0 : tx_burst;
+    s.rx_streams = rx_streams;
+    /* Hop to the sender's Wi-Fi channel (36) in the slots it spends there. Same 107.5 MB
+     * file, phone on Wi-Fi, 2026-12-11: 26.2 s without following, 6.67 s and 5.57 s with
+     * it (16.1 and 19.3 MB/s); each hop cost about 19 ms. Needs --fixed's home channel. */
+    s.follow = follow && fixed && !listen;
+    r.fixed_channel = fixed && !s.follow;
+    printf("rx_aggregation=%d tx_burst=%d rx_streams=%d follow=%u\n", rx_aggregation, tx_burst, rx_streams, s.follow);
     s.awdl_state.election.metric_first = 1;
     if (fixed) s.awdl_state.channel.strategy = AWDL_CHANSEQ_INTERSECT;
     /* Keep fixed_radio clear: that upstream option requests TX_NOACK for unicast. */
@@ -169,6 +235,12 @@ int main(int argc, char **argv) {
     int failed = 0;
     unsigned probes = 0;
     uint64_t last_probe = 0;
+    /* The radio path is timing-critical and uses little CPU. At normal priority a busy PC
+     * (measured 2026-12-11: a video render holding all 12 cores at 93-100%) stretched each
+     * USB send and register read from under 1 ms to 50-120 ms and a 107.5 MB receive from
+     * ~6.5 s to 13-16 s; these were the long-unexplained "USB send stall" episodes. */
+    if (!SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS))
+        fprintf(stderr, "could not raise process priority (error %lu)\n", GetLastError());
     if (timeBeginPeriod(1) != TIMERR_NOERROR) {
         fprintf(stderr, "could not request 1 ms scheduling resolution\n");
         awdl_sched_free(&s); pipe_radio_backend.close(&r); awdl_netif_close(net.nif); return 1;
@@ -265,10 +337,18 @@ int main(int argc, char **argv) {
         }
         if (s.unicast_count > queue_peak) queue_peak = s.unicast_count;
         if (clock_time_us() >= metrics_at) {
+            bulk_report(&net, clock_time_us());
+            if (!listen) read_tuning(&s, &r, fixed);
             printf("metrics tick_ms=%llu loops=%u loop_us=%llu max_loop_us=%llu tx_due_late_us=%llu queue=%u queue_peak=%u tx_unicast=%u rx=%u acks_merged=%u\n",
                 (unsigned long long)GetTickCount64(), loops, (unsigned long long)loop_us,
                 (unsigned long long)max_loop_us, (unsigned long long)tx_late_us,
                 s.unicast_count, queue_peak, s.awdl_state.stats.tx_data_unicast, received, s.acks_merged);
+            if (s.chan_switches || s.chan_switch_failed) {
+                printf("hops: switches=%u failed=%u avg_us=%llu max_us=%llu following=%d\n", s.chan_switches, s.chan_switch_failed,
+                    (unsigned long long)(s.chan_switches ? s.chan_switch_us / s.chan_switches : 0),
+                    (unsigned long long)s.chan_switch_max_us, s.following);
+                s.chan_switches = s.chan_switch_failed = 0; s.chan_switch_us = s.chan_switch_max_us = 0;
+            }
             if (s.ba.active || s.bar_seen || s.delba_seen)
                 printf("ba active=%d in_order=%u reordered=%u duplicates=%u holes_skipped=%u held=%u bar=%u delba=%u\n",
                     s.ba.active, s.ba.in_order, s.ba.reordered, s.ba.duplicates, s.ba.holes_skipped,
@@ -302,6 +382,6 @@ int main(int argc, char **argv) {
     awdl_netif_close(net.nif);
     return failed;
 usage:
-    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--tap NAME] [--service-port PORT] [--stop-file PATH]\n");
+    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--no-tx-burst] [--rx-streams-1] [--no-follow] [--tap NAME] [--service-port PORT] [--stop-file PATH]\n");
     return 2;
 }

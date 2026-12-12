@@ -1,6 +1,7 @@
 /* Port of OWL's daemon/core.c scheduling (jedbillyb/owl 832d70f + omdrop-owl
  * patches) from libev timers to due times. Same decisions, same guards.
  * GPL-3.0-or-later, as the code it derives from. */
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -38,6 +39,24 @@ static int build_action(struct awdl_sched *s, uint8_t *buf, enum awdl_action_typ
     if (len < 0 || !s->service_port) return len;
     if (s->ieee80211_state.fcs) return -1; /* Native service mode uses the radio's hardware FCS. */
     unsigned rt = buf[2] | buf[3] << 8;
+    /* The adapter is 2x2, but OWL's one-byte RX mask advertises only MCS0-7. */
+    for (unsigned off = rt + sizeof(struct ieee80211_hdr) + sizeof(struct awdl_action);
+         s->rx_streams == 2 && off + 3 <= (unsigned)len;) {
+        unsigned size = 3 + (buf[off + 1] | buf[off + 2] << 8);
+        if (size > (unsigned)len - off) return -1;
+        if (buf[off] == AWDL_ENHANCED_DATA_RATE_CAPABILITIES_TLV &&
+            size == sizeof(struct awdl_ht_capabilities_tlv)) {
+            if (len == 65535) return -1;
+            unsigned insert = off + offsetof(struct awdl_ht_capabilities_tlv, rx_mcs) + 1;
+            memmove(buf + insert + 1, buf + insert, len - insert);
+            buf[insert] = 0xff; /* second receive stream: MCS8-15 */
+            len++; size++;
+            buf[off + 1] = (uint8_t)(size - 3);
+            buf[off + 2] = (uint8_t)((size - 3) >> 8);
+            break;
+        }
+        off += size;
+    }
     for (unsigned off = rt + sizeof(struct ieee80211_hdr) + sizeof(struct awdl_action); off + 3 <= (unsigned)len;) {
         unsigned size = 3 + (buf[off + 1] | buf[off + 2] << 8);
         if (size > (unsigned)len - off) return -1;
@@ -63,6 +82,7 @@ static int build_action(struct awdl_sched *s, uint8_t *buf, enum awdl_action_typ
                                       0xfe, 0xff, 0x00, 0x00, 0xfe, 0xff, 0x00, 0x00};
         if (len + (int) sizeof vht > 65535) return -1;
         memcpy(buf + len, vht, sizeof vht);
+        if (s->rx_streams == 2) buf[len + 9] = 0xfa; /* RX MCS map: streams 1 and 2, MCS 0-9 */
         len += sizeof vht;
     }
     int n = awdl_service_records(buf + len, 65535 - len, s->awdl_state.self_address.ether_addr_octet,
@@ -107,10 +127,17 @@ static void switch_channel(struct awdl_sched *s, uint64_t now) {
 
 	if (num_new && num_new != num_old) {
 		/* As in core.c: only believe we moved if the radio took the request. */
-		if (s->radio->set_channel(s->radio_ctx, (unsigned int) num_new) < 0)
+		uint64_t t0 = clock_time_us();
+		if (s->radio->set_channel(s->radio_ctx, (unsigned int) num_new) < 0) {
 			log_warn("could not switch to channel %d (slot %d), radio still on %d", num_new, slot, num_old);
-		else
+			s->chan_switch_failed++;
+		} else {
 			awdl->channel.current = chan_new;
+			uint64_t took = clock_time_us() - t0;
+			s->chan_switches++;
+			s->chan_switch_us += took;
+			if (took > s->chan_switch_max_us) s->chan_switch_max_us = took;
+		}
 	}
 	s->due_chan = now + awdl_sync_next_aw_us(now, &awdl->sync);
 }
@@ -191,6 +218,67 @@ static void send_multicast(struct awdl_sched *s, uint64_t now) {
 		s->due_multicast = after(now, in);
 }
 
+#define FOLLOW_CHANNEL 36
+
+/* A phone associated to a Wi-Fi network on channel 36 gives our channel only about 7 of
+ * 16 slots during a transfer and spends most of the rest on 36, where it still accepts
+ * AWDL (its sequence says so). Measured 2026-12-11: the same 107.5 MB file took ~16 s
+ * with the phone on Wi-Fi and 5.65 s with its Wi-Fi off. While that phone is the bulk
+ * sender, take its sequence: its channel-36 slots as they are, our channel everywhere
+ * else, so awdl's per-slot switch moves the radio with it. Returns true while following. */
+static bool awdl_follow_sender(struct awdl_sched *state, uint64_t now) {
+	struct awdl_state *awdl = &state->awdl_state;
+	struct awdl_peer *p = NULL;
+	struct awdl_chan seq[AWDL_CHANSEQ_LENGTH];
+	const struct awdl_chan *home = NULL;
+	uint8_t ours = awdl_chan_num(awdl->channel.master, AWDL_CHAN_ENC_OPCLASS);
+	int away = 0;
+
+	bool fresh = state->follow && ours != FOLLOW_CHANNEL && state->follow_peer_seen &&
+	             now >= state->follow_peer_seen && now - state->follow_peer_seen <= 5000000 &&
+	             awdl_peer_get(awdl->peers.peers, &state->follow_peer, &p) == PEERS_OK &&
+	             p->is_valid && p->has_sequence;
+	if (fresh && compare_ether_addr(&p->addr, &awdl->election.sync_addr) != 0) {
+		/* Slot indices only mean the same thing for a peer in phase with us. */
+		int64_t off_tu = ((p->sync_offset / 1024) % 1024 + 1024 + 512) % 1024 - 512;
+		if (!p->has_sync_offset || off_tu > 16 || off_tu < -16)
+			fresh = false;
+	}
+	for (int i = 0; fresh && i < AWDL_CHANSEQ_LENGTH; i++) {
+		uint8_t num = awdl_chan_num(p->sequence[i], p->sequence_enc);
+		if (num == ours && !home) home = &p->sequence[i];
+		if (num == FOLLOW_CHANNEL) away++;
+	}
+	if (fresh && home && away) {
+		for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
+			seq[i] = awdl_chan_num(p->sequence[i], p->sequence_enc) == FOLLOW_CHANNEL ? p->sequence[i] : *home;
+		if (!state->following || awdl->channel.enc != p->sequence_enc ||
+		    memcmp(awdl->channel.sequence, seq, sizeof(seq))) {
+			awdl->channel.enc = p->sequence_enc;
+			memcpy(awdl->channel.sequence, seq, sizeof(seq));
+			awdl->channel.sequence_from_peer = 1;
+			awdl->channel.seq_src = p->addr;
+			awdl->channel.pinned_chan = 0;
+			printf("follow: %d of 16 slots on channel %d with %s\n", away, FOLLOW_CHANNEL, ether_ntoa(&p->addr));
+			fflush(stdout);
+		}
+		state->following = true;
+		return true;
+	}
+	if (state->following) {
+		/* Sender gone or no longer on 36: back to our channel in every slot. */
+		awdl_chanseq_init_static(awdl->channel.sequence, &awdl->channel.master);
+		awdl->channel.enc = AWDL_CHAN_ENC_OPCLASS;
+		awdl->channel.sequence_from_peer = 0;
+		awdl->channel.pinned_chan = 0;
+		memset(&awdl->channel.seq_src, 0, sizeof(awdl->channel.seq_src));
+		state->following = false;
+		printf("follow: ended, back on channel %d\n", ours);
+		fflush(stdout);
+	}
+	return false;
+}
+
 /* ---- Copied verbatim from OWL daemon/core.c (patched), only the state type renamed. ---- */
 
 /*
@@ -231,6 +319,9 @@ static void awdl_adopt_chanseq(struct awdl_sched *state) {
 	struct awdl_chan seq[AWDL_CHANSEQ_LENGTH];
 	enum awdl_chan_encoding enc;
 	uint64_t now = clock_time_us();
+
+	if (awdl_follow_sender(state, now))
+		return;
 
 	src = awdl_chanseq_source(awdl);
 
@@ -597,8 +688,15 @@ uint64_t awdl_sched_tick(struct awdl_sched *s) {
 	}
 	if (DUE(s->due_mif))
 		send_mif(s, now);
-	if (DUE(s->due_unicast))
+	if (DUE(s->due_unicast)) {
 		send_unicast(s, now);
+		/* Bounded drain; the window and the channel timer are rechecked after each send. */
+		for (unsigned i = 1; i < s->tx_burst; i++) {
+			now = clock_time_us();
+			if (DUE(s->due_chan) || !DUE(s->due_unicast)) break;
+			send_unicast(s, now);
+		}
+	}
 	if (DUE(s->due_multicast))
 		send_multicast(s, now);
 
@@ -721,12 +819,25 @@ static int process_frame(struct awdl_sched *s, const uint8_t *frame, int len) {
 
 	/* A failed aggregate may already have produced partial outputs. */
 	for (struct buf **d = data_arr; d < data; d++) {
-		if (result == RX_OK && buf_len(*d) > 1024) {
+		if (result == RX_OK && buf_len(*d) >= 14) {
 			const uint8_t *eth = buf_data(*d);
 			if (eth[12] == 0x86 && eth[13] == 0xdd &&
 			    !memcmp(eth, s->awdl_state.self_address.ether_addr_octet, 6)) {
-				memcpy(&s->receive_peer, eth + 6, 6);
-				s->receive_peer_seen = clock_time_us();
+				uint64_t seen = clock_time_us();
+				if (buf_len(*d) > 1024) {
+					memcpy(&s->receive_peer, eth + 6, 6);
+					s->receive_peer_seen = seen;
+				}
+				/* Any unicast to us (the TLS handshake, /Discover, /Ask) starts following
+				 * at once, so the upload does not spend its first second at half airtime
+				 * waiting for the 1 Hz peer tick. */
+				bool start = s->follow && !s->following &&
+				             (!s->follow_peer_seen || seen - s->follow_peer_seen > 1000000 ||
+				              memcmp(&s->follow_peer, eth + 6, 6));
+				memcpy(&s->follow_peer, eth + 6, 6);
+				s->follow_peer_seen = seen;
+				if (start)
+					awdl_follow_sender(s, seen);
 			}
 		}
 		if (result == RX_OK && s->deliver)

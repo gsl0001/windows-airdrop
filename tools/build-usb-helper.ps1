@@ -8,6 +8,16 @@ $MingwRoot = (Resolve-Path -LiteralPath $MingwRoot).Path
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $upstream = Join-Path $Deps 'libwdi-1.5.1'
 if (-not (Test-Path $upstream)) { Expand-Archive (Join-Path $Deps 'setup-downloads\libwdi-source.zip') -DestinationPath $Deps }
+# The vendor Wi-Fi package declares FeatureScore=FE, which outranks a default (FF) WinUSB
+# package every time Windows re-selects a driver, for example when the adapter re-enumerates
+# in USB 3 mode. A lower score makes our binding the one that sticks.
+$template = Join-Path $upstream 'libwdi\winusb.inf.in'
+$inf = Get-Content $template -Raw
+if ($inf -notmatch 'FeatureScore') {
+    $inf = $inf -replace '(\[USB_Install\]\r?\n)', "`$1FeatureScore = 80`r`n"
+    if ($inf -notmatch 'FeatureScore') { throw 'Cannot add FeatureScore to the WinUSB template.' }
+    Set-Content $template -Value $inf -NoNewline -Encoding ascii
+}
 $redist = Join-Path $Deps 'wdk-redist'
 & 7z.exe x (Join-Path $Deps 'setup-downloads\wdk-redist') "-o$redist" -y | Out-Null
 if ($LASTEXITCODE) { throw 'Cannot extract Microsoft WDK redistributables.' }
