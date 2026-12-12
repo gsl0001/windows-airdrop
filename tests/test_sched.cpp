@@ -812,6 +812,70 @@ TEST_F(Sim, slot_counts_and_new_channel_follow_only_active_sender) {
 }
 
 namespace {
+TEST_F(Sim, follows_unicast_sender_to_channel_36_and_returns_when_it_goes_quiet) {
+    auto &a = add();
+    awdl_sched_set_channel(&a.s, 149);
+    a.s.awdl_state.channel.strategy = AWDL_CHANSEQ_INTERSECT; /* as awdl_link --fixed */
+    a.s.follow = 1;
+    struct ether_addr phone = {{0x1e, 0x07, 0x09, 0xdc, 0x4a, 0x8e}};
+    struct awdl_peer *p;
+    awdl_peer_add(a.s.awdl_state.peers.peers, &phone, sim_now, nullptr, nullptr);
+    ASSERT_EQ(awdl_peer_get(a.s.awdl_state.peers.peers, &phone, &p), PEERS_OK);
+    const unsigned seq[AWDL_CHANSEQ_LENGTH] = {149, 149, 149, 0, 0, 0, 36, 36, 6, 149, 149, 0, 0, 0, 36, 36};
+    for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
+        p->sequence[i] = (struct awdl_chan) {{{(uint8_t) seq[i], seq[i] > 14 ? (uint8_t) 0x80 : (uint8_t) 0x51}}};
+    p->sequence_enc = AWDL_CHAN_ENC_OPCLASS;
+    p->is_valid = p->has_sequence = p->has_sync_offset = 1;
+    p->sync_offset = 0;
+
+    run_for(3000000); /* a known peer that sends us nothing is not followed */
+    EXPECT_FALSE(a.s.following);
+    for (unsigned ch : a.radio.channels) EXPECT_NE(ch, 36u);
+
+    a.radio.channels.clear();
+    for (int i = 0; i < 4; i++) { /* keep the sender fresh across the peer ticks */
+        ASSERT_EQ(awdl_peer_get(a.s.awdl_state.peers.peers, &phone, &p), PEERS_OK);
+        p->last_update = sim_now;
+        a.s.follow_peer = phone;
+        a.s.follow_peer_seen = sim_now;
+        run_for(1000000);
+    }
+    ASSERT_TRUE(a.s.following);
+    for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
+        EXPECT_EQ(awdl_chan_num(a.s.awdl_state.channel.sequence[i], a.s.awdl_state.channel.enc), seq[i] == 36 ? 36 : 149) << "slot " << i;
+    EXPECT_NE(std::find(a.radio.channels.begin(), a.radio.channels.end(), 36u), a.radio.channels.end());
+    EXPECT_NE(std::find(a.radio.channels.begin(), a.radio.channels.end(), 149u), a.radio.channels.end());
+
+    run_for(8000000); /* more than 5 s of silence from the sender */
+    EXPECT_FALSE(a.s.following);
+    for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
+        EXPECT_EQ(awdl_chan_num(a.s.awdl_state.channel.sequence[i], a.s.awdl_state.channel.enc), 149) << "slot " << i;
+    ASSERT_FALSE(a.radio.channels.empty());
+    EXPECT_EQ(a.radio.channels.back(), 149u);
+}
+
+TEST_F(Sim, an_out_of_phase_sender_is_not_followed) {
+    auto &a = add();
+    awdl_sched_set_channel(&a.s, 149);
+    a.s.awdl_state.channel.strategy = AWDL_CHANSEQ_INTERSECT; /* as awdl_link --fixed */
+    a.s.follow = 1;
+    struct ether_addr phone = {{0x1e, 0x07, 0x09, 0xdc, 0x4a, 0x8e}};
+    struct awdl_peer *p;
+    awdl_peer_add(a.s.awdl_state.peers.peers, &phone, sim_now, nullptr, nullptr);
+    ASSERT_EQ(awdl_peer_get(a.s.awdl_state.peers.peers, &phone, &p), PEERS_OK);
+    for (int i = 0; i < AWDL_CHANSEQ_LENGTH; i++)
+        p->sequence[i] = (struct awdl_chan) {{{(uint8_t) (i % 2 ? 36 : 149), 0x80}}};
+    p->sequence_enc = AWDL_CHAN_ENC_OPCLASS;
+    p->is_valid = p->has_sequence = p->has_sync_offset = 1;
+    p->sync_offset = 200 * 1024; /* 200 TU out of phase: its slot indices are not ours */
+    p->election.sync_addr = a.addr; /* it syncs to us, so it is not our master (masters are in phase) */
+    a.s.follow_peer = phone;
+    a.s.follow_peer_seen = sim_now;
+    run_for(1500000);
+    EXPECT_FALSE(a.s.following);
+    for (unsigned ch : a.radio.channels) EXPECT_NE(ch, 36u);
+}
+
 struct Released {
     std::vector<int> seqs;
     static void cb(void *ctx, const uint8_t *frame, int len) {
