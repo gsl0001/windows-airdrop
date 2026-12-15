@@ -556,6 +556,64 @@ TEST_F(Sim, vht80_mif_carries_vht_capabilities_and_still_parses) {
     EXPECT_TRUE(b.knows(a));
 }
 
+TEST_F(Sim, ampdu_exponent_changes_only_its_capability_bits_and_ldpc_stays_off) {
+    auto &a = add(); auto &b = add();
+    strcpy(a.s.awdl_state.name, "001122334455");
+    a.s.service_port = 8771;
+    a.s.vht80 = true;
+    a.s.ampdu_exp = 7; /* bits 23-25 all set */
+    EXPECT_EQ(awdl_sched_probe(&a.s, &b.addr), 0);
+    const auto &frame = a.radio.sent.back();
+    /* Info byte 0 stays 0x20: bit 4 (RX LDPC) must not be advertised. */
+    const uint8_t seven[] = {0x11, 14, 0, 0xbf, 12, 0x20, 0x00, 0x80, 0x03};
+    EXPECT_NE(std::search(frame.begin(), frame.end(), seven, seven + sizeof seven), frame.end());
+    EXPECT_EQ(awdl_sched_radio_rx(&b.s, frame.data(), frame.size()), RX_OK);
+    EXPECT_TRUE(b.knows(a));
+
+    a.s.ampdu_exp = 5; /* 0b101: bit 23 set, bits 24-25 = 0b10 */
+    EXPECT_EQ(awdl_sched_probe(&a.s, &b.addr), 0);
+    const uint8_t five[] = {0x11, 14, 0, 0xbf, 12, 0x20, 0x00, 0x80, 0x02};
+    const auto &f5 = a.radio.sent.back();
+    EXPECT_NE(std::search(f5.begin(), f5.end(), five, five + sizeof five), f5.end());
+}
+
+TEST_F(Sim, small_unicasts_share_one_amsdu_and_arrive_in_order) {
+    auto &a = add(); auto &b = add();
+    run_for(2000000);
+    ASSERT_TRUE(a.knows(b) && b.knows(a));
+    b.s.ack_amsdu = 4;
+    a.delivered.clear();
+    size_t sent_before = b.radio.sent.size();
+    const char *texts[] = {"ack one", "ack two!", "ack three", "ack 4", "ack five."};
+    for (const char *t : texts) {
+        auto f = eth_frame(a.addr, b.addr, t);
+        ASSERT_EQ(awdl_sched_host_tx(&b.s, f.data(), f.size()), 0);
+    }
+    std::string big(600, 'x'); /* over the A-MSDU size limit: goes alone */
+    auto bulk = eth_frame(a.addr, b.addr, big.c_str());
+    ASSERT_EQ(awdl_sched_host_tx(&b.s, bulk.data(), bulk.size()), 0);
+    run_for(1000000);
+
+    ASSERT_EQ(a.delivered.size(), 6u);
+    for (int i = 0; i < 5; i++) {
+        auto want = eth_frame(a.addr, b.addr, texts[i]);
+        EXPECT_EQ(a.delivered[i], want) << "frame " << i;
+    }
+    EXPECT_EQ(a.delivered[5], bulk);
+    EXPECT_EQ(b.s.amsdu_frames, 1u); /* four in one A-MSDU; the fifth has no small successor */
+    EXPECT_EQ(b.s.amsdu_msdus, 4u);
+    int qos_amsdu = 0, data = 0;
+    for (size_t i = sent_before; i < b.radio.sent.size(); i++) {
+        const auto &f = b.radio.sent[i];
+        size_t rt = f[2] | f[3] << 8;
+        if ((f[rt] & 0x0c) != 0x08) continue;
+        data++;
+        if (f[rt] == 0x88) { qos_amsdu++; EXPECT_EQ(f[rt + 24] & 0x80, 0x80); }
+    }
+    EXPECT_EQ(qos_amsdu, 1);
+    EXPECT_EQ(data, 3); /* the A-MSDU, the fifth small frame, the large frame */
+}
+
 TEST_F(Sim, native_service_records_are_in_mif_and_survive_owl_parsing) {
     auto &a = add(); auto &b = add();
     strcpy(a.s.awdl_state.name, "001122334455");

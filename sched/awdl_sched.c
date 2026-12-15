@@ -83,6 +83,12 @@ static int build_action(struct awdl_sched *s, uint8_t *buf, enum awdl_action_typ
         if (len + (int) sizeof vht > 65535) return -1;
         memcpy(buf + len, vht, sizeof vht);
         if (s->rx_streams == 2) buf[len + 9] = 0xfa; /* RX MCS map: streams 1 and 2, MCS 0-9 */
+        /* LDPC stays unadvertised: with the RX LDPC bits set the phone's frames stopped
+         * decoding and no transfer started (2026-12-14), whatever the chip can do. */
+        if (s->ampdu_exp >= 3 && s->ampdu_exp <= 7) { /* bits 23-25: max A-MPDU length exponent */
+            buf[len + 7] = (uint8_t) ((buf[len + 7] & 0x7f) | ((s->ampdu_exp & 1) << 7));
+            buf[len + 8] = (uint8_t) ((buf[len + 8] & ~0x03) | (s->ampdu_exp >> 1));
+        }
         len += sizeof vht;
     }
     int n = awdl_service_records(buf + len, 65535 - len, s->awdl_state.self_address.ether_addr_octet,
@@ -153,6 +159,53 @@ static void send_mif(struct awdl_sched *s, uint64_t now) {
 	s->due_mif = now + next_aw + ieee80211_tu_to_usec(eaw_len / 2);
 }
 
+/* Frames an A-MSDU may carry here: small IPv6 unicasts (TCP ACKs are ~86 bytes). */
+#define AMSDU_MAX_MSDU 256
+#define AMSDU_MAX_COUNT 16
+
+/* Send unicast[first..first+count) to one peer as a single QoS data frame carrying an
+ * A-MSDU, the format Apple peers use toward us (rx.c awdl_rx_data_amsdu): per subframe
+ * DA, SA, big-endian length, then LLC + AWDL data header + IPv6 packet, padded to four
+ * bytes except after the last. One channel access instead of `count`. Measured
+ * 2026-12-14 (93.9 MB file, phone on Wi-Fi, idle PC, interleaved): 3.76-4.70 s with
+ * four per frame against 4.77-6.70 s without. */
+static void send_amsdu(struct awdl_sched *s, unsigned first, unsigned count) {
+	uint8_t frame[64 + AMSDU_MAX_COUNT * (AMSDU_MAX_MSDU + 40)];
+	struct awdl_state *awdl = &s->awdl_state;
+	struct ether_addr dst;
+	uint8_t *ptr = frame;
+
+	read_ether_addr(s->unicast[first], ETHER_DST_OFFSET, &dst);
+	ptr += ieee80211_init_radiotap_header_rate(ptr, &awdl_data_tx_rate);
+	uint8_t *hdr = ptr;
+	ptr += ieee80211_init_awdl_data_hdr(ptr, &awdl->self_address, &dst, &s->ieee80211_state);
+	hdr[0] |= 0x80; /* QoS data */
+	*ptr++ = 0x80;  /* QoS control: TID 0, normal ack, A-MSDU present */
+	*ptr++ = 0x00;
+	for (unsigned k = 0; k < count; k++) {
+		const struct buf *b = s->unicast[first + k];
+		const uint8_t *eth = buf_data(b);
+		unsigned plen = (unsigned) buf_len(b) - ETHER_LENGTH;
+		unsigned body = sizeof(struct llc_hdr) + sizeof(struct awdl_data) + plen;
+		memcpy(ptr, eth + ETHER_DST_OFFSET, 6);
+		memcpy(ptr + 6, awdl->self_address.ether_addr_octet, 6);
+		ptr[12] = (uint8_t) (body >> 8);
+		ptr[13] = (uint8_t) body;
+		ptr += 14;
+		ptr += llc_init_awdl_hdr(ptr);
+		ptr += awdl_init_data(ptr, awdl);
+		memcpy(ptr, eth + ETHER_LENGTH, plen);
+		ptr += plen;
+		if (k + 1 < count)
+			for (unsigned pad = (4 - ((14 + body) % 4)) % 4; pad; pad--) *ptr++ = 0;
+	}
+	awdl->stats.tx_data += count;
+	awdl->stats.tx_data_unicast += count;
+	s->amsdu_frames++;
+	s->amsdu_msdus += count;
+	radio_send(s, frame, (int) (ptr - frame));
+}
+
 static void send_unicast(struct awdl_sched *s, uint64_t now) {
 	struct awdl_state *awdl = &s->awdl_state;
 	struct awdl_peer *peer;
@@ -177,6 +230,28 @@ static void send_unicast(struct awdl_sched *s, uint64_t now) {
 				uint64_t retry = after(now, in);
 				if (retry < s->due_unicast) s->due_unicast = retry;
 				continue;
+			}
+			/* Consecutive small frames to this peer share one A-MSDU. Only a run that
+			 * starts here: taking later ones would reorder them past what is between. */
+			unsigned run = 1;
+			unsigned limit = s->ack_amsdu < AMSDU_MAX_COUNT ? s->ack_amsdu : AMSDU_MAX_COUNT;
+			if (limit >= 2 && buf_len(frame) <= AMSDU_MAX_MSDU) {
+				struct ether_addr next;
+				while (run < limit && i + run < s->unicast_count && buf_len(s->unicast[i + run]) <= AMSDU_MAX_MSDU) {
+					read_ether_addr(s->unicast[i + run], ETHER_DST_OFFSET, &next);
+					if (compare_ether_addr(&next, &dst) != 0) break;
+					run++;
+				}
+			}
+			if (run >= 2) {
+				send_amsdu(s, i, run);
+				for (unsigned k = 0; k < run; k++) buf_free(s->unicast[i + k]);
+				memmove(s->unicast + i, s->unicast + i + run, (s->unicast_count - i - run) * sizeof(*s->unicast));
+				memmove(s->unicast_merges + i, s->unicast_merges + i + run,
+				        (s->unicast_count - i - run) * sizeof(*s->unicast_merges));
+				s->unicast_count -= run;
+				if (s->unicast_count) s->due_unicast = now;
+				return;
 			}
 			send_data(s, frame);
 			awdl->stats.tx_data_unicast++;
