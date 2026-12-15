@@ -12,7 +12,7 @@
 
 **PulseIt lets a Windows PC exchange files with a nearby iPhone using AirDrop. No iPhone app is needed.**
 
-> **Developer preview:** this needs a specific USB Wi-Fi adapter and administrator setup. It does not work with your PC's built-in Wi-Fi alone. iPhone-to-PC transfers were measured repeatedly on the current build (an 80 MB file in about 14–20 seconds); PC-to-iPhone was last verified on an earlier build. [Current limits →](docs/limitations.md)
+> **Developer preview:** this needs a specific USB Wi-Fi adapter and administrator setup. It does not work with your PC's built-in Wi-Fi alone. iPhone-to-PC transfers were measured repeatedly on the current build (a 94 MB file in about 4–5 seconds); PC-to-iPhone was last verified on an earlier build. [Current limits →](docs/limitations.md)
 
 ## What you need
 
@@ -74,19 +74,35 @@ For a bug report, include the revision, adapter USB ID, direction, file size and
 
 ## How fast is it?
 
-Receiving an **80 MB file from an iPhone takes about 14–20 seconds (roughly 4–6 MB/s)**, down from about two minutes in 0.2.7. A Mac receives the same file in under 5 seconds, so there is still a gap. What changed:
+Receiving a **94 MB file from an iPhone 14 Pro Max takes about 4–5 seconds (20–25 MB/s)**. The same transfer took 14–20 seconds in October 2026 and about two minutes in 0.2.7.
+
+| Build | File | Time | Speed |
+| --- | --- | --- | --- |
+| 0.2.7 | 80 MB | about 2 minutes | under 1 MB/s |
+| October 2026 | 80 MB | 14–20 s | 4–6 MB/s |
+| Channel following (December 11, 2026) | 107.5 MB | 6.1–6.6 s (five runs) | 16–18 MB/s |
+| Packed replies (December 14, 2026) | 93.9 MB | 3.8–4.7 s (four runs) | 20–25 MB/s |
+
+A Mac is still about twice as fast: a [MacRumors forum measurement](https://forums.macrumors.com/threads/2361180/) of the same phone model sending 28 GB to a MacBook Pro works out to 49–59 MB/s. What changed since October:
+
+- **Channel following.** The phone hops between channel 149 and channel 36 during a transfer. The radio now hops with it instead of waiting on 149, so it hears the phone in far more of its time slots. Start the link with `--no-follow` to stay on one channel.
+- **Fewer, larger replies.** Up to four TCP acknowledgements are merged into one, several go out per turn, and small ones are packed into a single Wi-Fi frame (A-MSDU), so replies take less of the phone's airtime. `--no-tx-burst` and `--no-ack-amsdu` turn the last two off.
+- **Two-stream receive.** The link advertises two spatial streams, which the adapter supports. `--rx-streams-1` goes back to one.
+- **Higher process priority.** The radio bridge and link run at high priority so another busy program on the PC cannot starve them mid-transfer.
+
+Earlier changes that still apply:
 
 - **80 MHz receive.** On channels 149, 36 and 44 the radio now listens at 80 MHz and the link advertises VHT, so the phone sends at its fastest rates. Start the bridge with `--width20` to go back to 20 MHz.
 - **Block Ack reordering.** Aggregated frames the phone retransmits are put back in order before TCP sees them, instead of triggering slow recovery. It is on by default; start the link with `--no-rx-aggregation` to turn it off.
-- **Cheaper replies.** Our TCP acknowledgements go out at 54 Mbit/s instead of 12, and back-to-back acknowledgements are merged (at most one per queued frame), so they use less of the phone's airtime.
+- **Faster replies.** Our TCP acknowledgements go out at 54 Mbit/s instead of 12.
 - **Faster finish.** The receiver recognises the end of the upload after a quarter-second pause instead of waiting for a final chunk the iPhone never sends.
 - **Quiet radio logging** by default, so per-frame logging no longer stalls the bridge.
 
-Speed depends heavily on the phone. When the iPhone is connected to a Wi-Fi network on another channel, it gives AirDrop fewer of its time slots and transfers slow down; the phone gives AirDrop the most time when it is not connected to another Wi-Fi network. Sending from the PC has not been re-measured since these changes.
+These are samples from one phone, one PC and one Wi-Fi network, not a guarantee. Speed still depends on the phone: it decides how many time slots AirDrop gets and on which channels, and channel following only helps when its second channel is 36. Plug the adapter into a port away from other USB 3 devices; a noisy port cut speed sharply in testing. The adapter runs at USB 2 speed on purpose, because its USB 3 mode raised radio noise and made transfers slower. Sending from the PC has not been re-measured since these changes.
 
 ## What works — and what still needs testing
 
-iPhone-to-PC transfers work on the current build and were measured repeatedly with an 80 MB file. Earlier builds also completed PC-to-iPhone transfers, including a **135.6 MB outgoing video**. The 0.2.7 startup fix passed ten adapter start/stop cycles. Current-build PC-to-iPhone transfer, Bluetooth coexistence, clean-PC install/restoration and sustained reliability remain open. **Contacts Only is unsupported.** This is not Apple-account identity verification.
+iPhone-to-PC transfers work on the current build and were measured repeatedly with files of about 100 MB. Earlier builds also completed PC-to-iPhone transfers, including a **135.6 MB outgoing video**. The 0.2.7 startup fix passed ten adapter start/stop cycles. Current-build PC-to-iPhone transfer, Bluetooth coexistence, clean-PC install/restoration and sustained reliability remain open. **Contacts Only is unsupported.** This is not Apple-account identity verification.
 
 [Detailed limitations](docs/limitations.md) · [Architecture](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [Privacy](PRIVACY.md) · [Code signing policy](CODE-SIGNING.md)
 
