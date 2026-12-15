@@ -51,6 +51,13 @@ struct awdl_sched {
 	unsigned chan_switches, chan_switch_failed;
 	uint64_t chan_switch_us, chan_switch_max_us;
 	unsigned tx_burst; /* most queued unicasts sent per tick; 0 or 1 = one */
+	/* Pack up to this many consecutive small unicasts to one peer into a single A-MSDU
+	 * frame, so they share one channel access (awdl_link defaults to 4; 0 or 1 = off). */
+	unsigned ack_amsdu;
+	/* Experiment: advertised VHT maximum A-MPDU length exponent, 3 (64 KB) to 7 (1 MB);
+	 * 0 keeps 3. Not shown to change the phone's burst size (2026-12-14). */
+	unsigned ampdu_exp;
+	unsigned amsdu_frames, amsdu_msdus;
 	unsigned rx_streams; /* 2: advertise two receive streams (HT MCS8-15, VHT 2SS) */
 	bool vht80; /* advertise VHT capabilities; set from the bridge's confirmed 80 MHz tune */
 	struct ba_reorder ba; /* receive reordering for the accepted Block Ack session */
