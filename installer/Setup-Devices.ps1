@@ -35,7 +35,7 @@ public static class PulseUsbRestore {
     if ($reboot) { Write-Output 'Windows requested a reboot to complete the driver change.' }
 }
 if ($Action -eq 'Cleanup') {
-    foreach ($name in @('PulseIt TCP on awdl0','PulseIt mDNS on awdl0','PulseDrop TCP on awdl0','PulseDrop mDNS on awdl0')) {
+    foreach ($name in @('PulseIt TCP on awdl0','PulseIt mDNS on awdl0','PulseIt TCP on awdl1','PulseIt mDNS on awdl1','PulseDrop TCP on awdl0','PulseDrop mDNS on awdl0')) {
         Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Where-Object {
             ($_ | Get-NetFirewallApplicationFilter).Program -eq (Join-Path $Root 'runtime\python.exe')
         } | Remove-NetFirewallRule

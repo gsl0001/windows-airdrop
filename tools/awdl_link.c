@@ -1,4 +1,4 @@
-/* Bounded native AWDL link runner, optionally connected to a Windows TAP. */
+/* Bounded native AWDL link runner, optionally connected to a Windows TAP or Wintun adapter. */
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,11 +10,14 @@
 #include "peers.h"
 #include "tx.h"
 #include "awdl_netif.h"
+#include "rx_join.h"
 
 struct network_context {
     struct awdl_netif *nif;
     uint8_t mac[6];
-    unsigned delivered, queued, dropped, write_errors, neighbor_errors;
+    int wintun;
+    struct rx_join join;
+    unsigned delivered, queued, dropped, neighbor_errors;
     int failed;
     /* One incoming bulk run (large frames less than 500 ms apart), for an exact rate. */
     uint64_t bulk_first, bulk_last, bulk_bytes;
@@ -22,9 +25,10 @@ struct network_context {
 
 /* Experiment knobs re-read every metrics tick from %LOCALAPPDATA%\PulseIt\tune.txt
  * (key=value lines: ack_merge_limit, tx_burst, rx_streams, follow, ack_amsdu,
- * ampdu_exp; see awdl_sched.h), so a setting can change
- * between two transfers without restarting the radio. Absent file: nothing changes. */
-static void read_tuning(struct awdl_sched *s) {
+ * ampdu_exp; see awdl_sched.h, and with --wintun join_limit; see rx_join.h), so a
+ * setting can change between two transfers without restarting the radio. Absent
+ * file: nothing changes. */
+static void read_tuning(struct awdl_sched *s, struct network_context *net) {
     char path[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", path, sizeof path);
     if (!n || n > sizeof path - 24) return;
@@ -38,7 +42,8 @@ static void read_tuning(struct awdl_sched *s) {
                            !strcmp(key, "rx_streams") ? &s->rx_streams :
                            !strcmp(key, "follow") ? &s->follow :
                            !strcmp(key, "ack_amsdu") ? &s->ack_amsdu :
-                           !strcmp(key, "ampdu_exp") ? &s->ampdu_exp : NULL;
+                           !strcmp(key, "ampdu_exp") ? &s->ampdu_exp :
+                           !strcmp(key, "join_limit") && net->wintun ? &net->join.limit : NULL;
         if (!target || v > 64 || (target == &s->rx_streams && v != 1 && v != 2) ||
             (target == &s->ampdu_exp && v != 0 && (v < 3 || v > 7)) || *target == v) continue;
         *target = v;
@@ -62,15 +67,22 @@ static int wanted(const struct network_context *net, const uint8_t *frame, int l
     return !memcmp(frame, net->mac, 6) || (frame[0] == 0x33 && frame[1] == 0x33);
 }
 
+static int write_host(void *ctx, const uint8_t *frame, int len) {
+    struct network_context *net = ctx;
+    return awdl_netif_write(net->nif, frame, len);
+}
+
 static void deliver(void *ctx, const uint8_t *frame, int len) {
     struct network_context *net = ctx;
     if (!wanted(net, frame, len)) net->dropped++;
-    /* One rejected frame (e.g. oversized) must not end the session. */
-    else if (awdl_netif_write(net->nif, frame, len) < 0) net->write_errors++;
     else {
+        uint64_t now = clock_time_us();
+        /* One rejected frame (e.g. oversized) must not end the session; it only counts. */
+        unsigned errors = net->join.write_errors;
+        rx_join_frame(&net->join, frame, len, now);
+        if (net->join.write_errors != errors) return;
         net->delivered++;
         if (len > 1000) {
-            uint64_t now = clock_time_us();
             if (!net->bulk_bytes || now - net->bulk_last > 500000) { bulk_report(net, now + 1000000); net->bulk_first = now; net->bulk_bytes = 0; }
             /* 85 MB on the wire is an 80 MB file plus TCP/IP/TLS overhead (the 107.5 MB test
              * file measures 114.1 MB here), so this line times "the first 80 MB". */
@@ -128,7 +140,10 @@ int main(int argc, char **argv) {
      * ~27-35 s to ~20-25 s (2026-10-21, two runs); 12 stays as the compatible fallback. */
     unsigned data_rate = 54;
     const char *stop_file = NULL;
-    const char *tap_name = NULL;
+    const char *tap_name = NULL, *wintun_name = NULL;
+    /* A first guess: larger packets save ACKs, but the sender's TCP is clocked by them. */
+    int join = 8, join_set = 0, mac_set = 0;
+    struct ether_addr own_mac;
     if (argc < 4) goto usage;
     for (int i = 4; i < argc; i++) {
         if (!strcmp(argv[i], "--probe")) probe = 1;
@@ -153,6 +168,19 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(argv[i], "--stop-file") && i + 1 < argc) stop_file = argv[++i];
         else if (!strcmp(argv[i], "--tap") && i + 1 < argc) tap_name = argv[++i];
+        else if (!strcmp(argv[i], "--wintun") && i + 1 < argc) wintun_name = argv[++i];
+        else if (!strcmp(argv[i], "--join") && i + 1 < argc) {
+            char *jend; unsigned long v = strtoul(argv[++i], &jend, 10);
+            if (jend == argv[i] || *jend || v > TCP_MERGE_MAX_SEGMENTS) goto usage;
+            join = (int) v; join_set = 1;
+        }
+        else if (!strcmp(argv[i], "--mac") && i + 1 < argc) {
+            unsigned m[6]; int used = 0;
+            if (sscanf(argv[++i], "%2x:%2x:%2x:%2x:%2x:%2x%n", m, m + 1, m + 2, m + 3, m + 4, m + 5, &used) != 6 ||
+                argv[i][used] || (m[0] & 1)) goto usage;
+            for (int b = 0; b < 6; b++) own_mac.ether_addr_octet[b] = (uint8_t) m[b];
+            mac_set = 1;
+        }
         else if (!strcmp(argv[i], "--service-port") && i + 1 < argc) {
             char *tail; unsigned long port = strtoul(argv[++i], &tail, 10);
             if (*tail || !port || port > 65535) goto usage;
@@ -161,6 +189,7 @@ int main(int argc, char **argv) {
     }
     if (probe && listen) goto usage;
     if (match && !fixed) goto usage; /* matching moves the one fixed channel */
+    if (wintun_name ? tap_name != NULL : join_set || mac_set) goto usage; /* TAP takes neither */
     awdl_data_tx_rate = (struct ieee80211_tx_rate){ .legacy = data_rate, .mcs = -1, .sgi = 0 };
     char *end;
     unsigned channel = strtoul(argv[2], &end, 10);
@@ -169,7 +198,8 @@ int main(int argc, char **argv) {
     if (*end || seconds < 1 || seconds > 3600) return 2;
     struct pipe_radio r = {0};
     r.name = argv[1]; r.channel = channel; r.fixed_channel = fixed;
-    struct network_context net = {0};
+    static struct network_context net; /* too large for the stack */
+    net.join.write = write_host; net.join.ctx = &net;
     if (tap_name) {
         if (awdl_netif_open(&net.nif, tap_name) < 0 || awdl_netif_up(net.nif) < 0) {
             fprintf(stderr, "TAP setup failed: install TAP-Windows6 and run as administrator (docs/build.md)\n");
@@ -179,7 +209,8 @@ int main(int argc, char **argv) {
         struct ether_addr mac;
         awdl_netif_mac(net.nif, &mac);
         memcpy(r.mac, &mac, 6);
-        memcpy(net.mac, &mac, 6);
+    } else if (mac_set) {
+        memcpy(r.mac, &own_mac, 6);
     } else {
     /* Random local unicast address per run, shared with the hardware ACK identity. */
     HCRYPTPROV provider;
@@ -189,6 +220,18 @@ int main(int argc, char **argv) {
     if (!random_ok) return 1;
     r.mac[0] = (r.mac[0] | 2) & 0xfe;
     }
+    if (wintun_name) {
+        struct ether_addr mac;
+        memcpy(&mac, r.mac, 6);
+        if (awdl_netif_open_wintun(&net.nif, wintun_name, &mac) < 0 || awdl_netif_up(net.nif) < 0) {
+            fprintf(stderr, "Wintun setup failed: put wintun.dll beside awdl_link.exe and run as administrator (docs/build.md)\n");
+            awdl_netif_close(net.nif);
+            return 1;
+        }
+        net.wintun = 1;
+        net.join.limit = join;
+    }
+    memcpy(net.mac, r.mac, 6);
     if (pipe_radio_backend.open(&r) < 0) { fprintf(stderr, "radio bridge open/handshake failed\n"); awdl_netif_close(net.nif); return 1; }
     struct ether_addr self;
     memcpy(&self, r.mac, 6);
@@ -196,7 +239,7 @@ int main(int argc, char **argv) {
     char hostname[32] = "Windows-AWDL";
     if (service_port) snprintf(hostname, sizeof hostname, "%02x%02x%02x%02x%02x%02x", r.mac[0], r.mac[1], r.mac[2], r.mac[3], r.mac[4], r.mac[5]);
     struct awdl_sched s;
-    awdl_sched_init(&s, hostname, &self, chan, &pipe_radio_backend, &r, tap_name ? deliver : NULL, &net);
+    awdl_sched_init(&s, hostname, &self, chan, &pipe_radio_backend, &r, net.nif ? deliver : NULL, &net);
     s.service_port = service_port;
     /* Accept the phone's Block Ack agreements and reorder its A-MPDU retransmissions
      * before TCP sees them; every measured 80 MB receive since 2026-10-20 ran with it.
@@ -231,8 +274,9 @@ int main(int argc, char **argv) {
     /* Keep fixed_radio clear: that upstream option requests TX_NOACK for unicast. */
     s.awdl_state.peer_cb = peer_added; s.awdl_state.peer_cb_data = &net;
     s.awdl_state.peer_remove_cb = peer_removed; s.awdl_state.peer_remove_cb_data = &net;
-    if (tap_name) {
-        printf("TAP connected; interface index=%lu\n", awdl_netif_ifindex(net.nif));
+    if (net.nif) {
+        printf("%s connected; interface index=%lu join_limit=%u\n", net.wintun ? "Wintun" : "TAP",
+            awdl_netif_ifindex(net.nif), net.join.limit);
     }
     s.awdl_state.filter_rssi = 0;
     unsigned received = 0, accepted = 0, ack_to_self = 0, peak_peers = 0;
@@ -302,6 +346,8 @@ int main(int argc, char **argv) {
             if (i >= 15 && clock_time_us() >= next) break;
         }
         if (failed || net.failed) { failed = 1; break; }
+        /* Before reading the stack's frames, so the ACKs this causes leave in the same pass. */
+        rx_join_poll(&net.join, clock_time_us());
         if (match && clock_time_us() >= next_match) {
             int slots[AWDL_MATCH_CHANNELS];
             int peers = awdl_sched_count_slots(&s, match_channels, AWDL_MATCH_CHANNELS, slots);
@@ -342,7 +388,7 @@ int main(int argc, char **argv) {
         if (s.unicast_count > queue_peak) queue_peak = s.unicast_count;
         if (clock_time_us() >= metrics_at) {
             bulk_report(&net, clock_time_us());
-            if (!listen) read_tuning(&s);
+            if (!listen) read_tuning(&s, &net);
             /* Following moves the radio per slot; without it --fixed keeps the radio pinned.
              * Pin again only once the radio is back home, or the return hop is refused. */
             r.fixed_channel = fixed && !s.follow && !s.following && r.channel == matcher.current;
@@ -353,6 +399,10 @@ int main(int argc, char **argv) {
             if (s.amsdu_frames) {
                 printf("amsdu: frames=%u msdus=%u\n", s.amsdu_frames, s.amsdu_msdus);
                 s.amsdu_frames = s.amsdu_msdus = 0;
+            }
+            if (net.join.packets) {
+                printf("join: limit=%u packets=%u segments=%u\n", net.join.limit, net.join.packets, net.join.segments);
+                net.join.packets = net.join.segments = 0;
             }
             if (s.chan_switches || s.chan_switch_failed) {
                 printf("hops: switches=%u failed=%u avg_us=%llu max_us=%llu following=%d\n", s.chan_switches, s.chan_switch_failed,
@@ -372,19 +422,21 @@ int main(int argc, char **argv) {
         /* Sleep only when idle: a loop that moved frames goes straight back for
          * more, and so does one with a unicast due now. A unicast waiting for
          * the peer's next availability window is not work: spinning on it
-         * would issue empty RX pipe requests until the window opens. */
-        if (!drained && !(s.unicast_count && s.due_unicast <= clock_time_us())) Sleep(1);
+         * would issue empty RX pipe requests until the window opens. Held data
+         * waits less than the shortest sleep. */
+        if (!drained && !net.join.held.length && !(s.unicast_count && s.due_unicast <= clock_time_us())) Sleep(1);
     }
     printf("RX=%u OWL_OK=%u peers=%d peak_peers=%u ACK_to_local=%u action_attempts=%u directed_probes=%u bridge_failed=%d\n",
         received, accepted, awdl_peers_length(s.awdl_state.peers.peers), peak_peers, ack_to_self,
         s.awdl_state.stats.tx_action, probes, failed);
     if (net.nif) {
+        rx_join_flush(&net.join);
         struct awdl_peer *peer;
         awdl_peers_it_t it = awdl_peers_it_new(s.awdl_state.peers.peers);
         while (awdl_peers_it_next(it, &peer) == PEERS_OK) peer_removed(peer, &net);
         awdl_peers_it_free(it);
-        printf("TAP host_to_awdl=%u awdl_to_host=%u dropped=%u write_errors=%u neighbor_errors=%u failed=%d\n",
-            net.queued, net.delivered, net.dropped, net.write_errors, net.neighbor_errors, net.failed);
+        printf("%s host_to_awdl=%u awdl_to_host=%u dropped=%u write_errors=%u neighbor_errors=%u failed=%d\n",
+            net.wintun ? "Wintun" : "TAP", net.queued, net.delivered, net.dropped, net.join.write_errors, net.neighbor_errors, net.failed);
         if (net.failed) failed = 1;
     }
     timeEndPeriod(1);
@@ -393,6 +445,6 @@ int main(int argc, char **argv) {
     awdl_netif_close(net.nif);
     return failed;
 usage:
-    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--no-tx-burst] [--rx-streams-1] [--no-follow] [--no-ack-amsdu] [--tap NAME] [--service-port PORT] [--stop-file PATH]\n");
+    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--no-tx-burst] [--rx-streams-1] [--no-follow] [--no-ack-amsdu] [--tap NAME | --wintun NAME [--mac MAC] [--join 0..64 (default 8)]] [--service-port PORT] [--stop-file PATH]\n");
     return 2;
 }

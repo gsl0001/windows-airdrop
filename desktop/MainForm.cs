@@ -26,6 +26,7 @@ sealed class MainForm : Form
     readonly ToolStripMenuItem recoverItem = new("Bluetooth recovery…"), stopItem = new("Stop receiving");
     readonly ToolStripMenuItem fasterItem = new("Compatible sending (12 Mbit/s)") { CheckOnClick = true };
     readonly ToolStripMenuItem matchItem = new("Match iPhone's Wi-Fi channel") { CheckOnClick = true };
+    readonly ToolStripMenuItem joinItem = new("Join received packets (experimental)") { CheckOnClick = true };
     static readonly TimeSpan LostGrace = TimeSpan.FromSeconds(60);
     readonly List<DeviceRow> rows = [];
     readonly HashSet<string> known = [];
@@ -101,7 +102,7 @@ sealed class MainForm : Form
 
         var profileItem = new ToolStripMenuItem("Name && icon…"); var openFiles = new ToolStripMenuItem("Open received files");
         var exportLogs = new ToolStripMenuItem("Export diagnostics…"); var openLogs = new ToolStripMenuItem("Open logs"); var activityItem = new ToolStripMenuItem("Activity");
-        menu.Items.AddRange([profileItem, new ToolStripSeparator(), openFiles, activityItem, openLogs, exportLogs, new ToolStripSeparator(), matchItem, fasterItem, recoverItem, stopItem]);
+        menu.Items.AddRange([profileItem, new ToolStripSeparator(), openFiles, activityItem, openLogs, exportLogs, new ToolStripSeparator(), matchItem, fasterItem, joinItem, recoverItem, stopItem]);
         foreach (ToolStripItem item in menu.Items) item.ForeColor = Theme.Text;
 
         activity.Multiline = true; activity.ReadOnly = true; activity.ScrollBars = ScrollBars.Vertical; activity.BorderStyle = BorderStyle.None;
@@ -124,6 +125,13 @@ sealed class MainForm : Form
                 session.SetMatchChannel(matchItem.Checked);
                 sendHint.Text = matchItem.Checked ? "The radio will follow the iPhone between channels 149 and 36." : "The radio will stay on channel 149.";
             } catch (Exception e) { matchItem.Checked = session.MatchChannel; MessageBox.Show(this, e.Message, "PulseIt"); }
+        };
+        joinItem.Checked = session.JoinReceived; joinItem.Available = session.JoinAvailable;
+        joinItem.Click += (_, _) => {
+            try {
+                session.SetJoinReceived(joinItem.Checked);
+                sendHint.Text = joinItem.Checked ? "Joining received packets on the awdl1 adapter from the next start." : "Receiving on the usual awdl0 adapter.";
+            } catch (Exception e) { joinItem.Checked = session.JoinReceived; MessageBox.Show(this, e.Message, "PulseIt"); }
         };
         session.Log += line => UI(() => Append(line)); session.Changed += () => UI(UpdateControls);
         session.DeviceFound += device => {
@@ -313,7 +321,7 @@ sealed class MainForm : Form
     {
         bool running = session.Running, working = session.Working;
         adapter.Text = $"T3U · {(session.MatchChannel ? "Auto" : "149")} · {(session.CompatibleSending ? 12 : 54)} Mbit/s PHY";
-        fasterItem.Enabled = matchItem.Enabled = !running && !working && !busy;
+        fasterItem.Enabled = matchItem.Enabled = joinItem.Enabled = !running && !working && !busy;
         if (running && !wasRunning) endsAt = DateTime.Now.AddHours(1);
         wasRunning = running;
         dot.Color = running ? Theme.Green : working ? Theme.Orange : Theme.Off; dot.Invalidate();

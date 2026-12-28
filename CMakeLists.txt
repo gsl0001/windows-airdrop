@@ -73,8 +73,9 @@ add_library(awdl_sched STATIC sched/awdl_sched.c sched/awdl_service.c sched/ba_r
 target_include_directories(awdl_sched PUBLIC sched radio)
 target_link_libraries(awdl_sched PUBLIC awdl)
 
-# awdl0 on Windows: TAP-Windows6 + IP Helper neighbour/address tables.
-add_library(awdl_netif STATIC netif/awdl_netif_win.c)
+# awdl0 on Windows: TAP-Windows6 or Wintun + IP Helper neighbour/address tables.
+add_library(awdl_netif STATIC netif/awdl_netif_win.c netif/wintun_dev.c
+    netif/host_frame.c netif/rx_join.c netif/tcp_merge.c)
 target_include_directories(awdl_netif PUBLIC netif compat)
 target_compile_definitions(awdl_netif PRIVATE _WIN32_WINNT=0x0A00)
 target_link_libraries(awdl_netif PUBLIC iphlpapi ws2_32)
@@ -84,7 +85,8 @@ add_executable(owl_tests
     ${OWL}/tests/test_wire.cpp ${OWL}/tests/test_awdl_sync.cpp
     ${OWL}/tests/test_awdl_peers.cpp ${OWL}/tests/test_awdl_election.cpp
     ${OWL}/tests/test_awdl_channel.cpp ${OWL}/tests/test_awdl_txgate.cpp
-    tests/test_mock_radio.cpp tests/test_sched.cpp tests/test_netif.cpp)
+    tests/test_mock_radio.cpp tests/test_sched.cpp tests/test_netif.cpp
+    tests/test_rx_join.cpp)
 target_link_libraries(owl_tests awdl_sched radio_mock awdl_netif GTest::gtest_main)
 include(GoogleTest)
 gtest_discover_tests(owl_tests)
@@ -108,3 +110,8 @@ add_test(NAME link.reject_conflicting_modes COMMAND awdl_link unused 6 1 --probe
 set_tests_properties(link.reject_conflicting_modes PROPERTIES WILL_FAIL TRUE)
 add_test(NAME link.reject_missing_tap_name COMMAND awdl_link unused 6 1 --tap)
 set_tests_properties(link.reject_missing_tap_name PROPERTIES WILL_FAIL TRUE)
+add_test(NAME link.reject_join_without_wintun COMMAND awdl_link unused 6 1 --tap awdl0 --join 8)
+add_test(NAME link.reject_tap_with_wintun COMMAND awdl_link unused 6 1 --tap awdl0 --wintun awdl1)
+add_test(NAME link.reject_multicast_mac COMMAND awdl_link unused 6 1 --wintun awdl1 --mac 01:00:00:00:00:01)
+set_tests_properties(link.reject_join_without_wintun link.reject_tap_with_wintun link.reject_multicast_mac
+    PROPERTIES PASS_REGULAR_EXPRESSION "usage: awdl_link")

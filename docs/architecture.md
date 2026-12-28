@@ -2,7 +2,9 @@
 
 `PulseIt.exe` supervises the native link, standalone radio bridge, Python HTTPS receiver/sender and BLE helper. Helpers belong to a session and are drained or stopped when it ends. Readiness reports the failing startup stage and helper exit instead of a generic timeout.
 
-`awdl_link.exe` links GPL-3.0-or-later OWL. It drives synchronization, peers, scheduled frames and a TAP-Windows6 interface. `devourer-bridge.exe` is a separate GPL-2.0-only executable owning USB, RX, injection, channel and hardware ACK identity. They exchange bounded messages over a local single-client named pipe. The shared protocol and frame filter are MIT licensed; neither build links the other project's objects.
+`awdl_link.exe` links GPL-3.0-or-later OWL. It drives synchronization, peers, scheduled frames and a TAP-Windows6 interface (`awdl0`), or optionally a Wintun one (`awdl1`). `devourer-bridge.exe` is a separate GPL-2.0-only executable owning USB, RX, injection, channel and hardware ACK identity. They exchange bounded messages over a local single-client named pipe. The shared protocol and frame filter are MIT licensed; neither build links the other project's objects.
+
+Joining received packets is experimental and off by default. Windows acknowledges about every second TCP packet, and each acknowledgement costs airtime. With `--wintun`, the link holds consecutive segments of one connection for at most about 3 ms and hands Windows one larger packet. TAP-Windows6 is Layer 2 with a fixed MTU, so this needs Wintun, which is Layer 3: the link adds and removes the Ethernet header itself. Whether it speeds up transfers on the Archer T3U has not been measured.
 
 The Python service handles discovery, approval and uploads over HTTPS on the AWDL link-local interface. It uses bounded disk-backed streaming, validates archives and approved metadata, and publishes a completed transfer folder only after validation. An OS-held folder lease prevents competing receivers sharing a destination. Only explicit matching approval accepts a transfer; silence declines.
 
