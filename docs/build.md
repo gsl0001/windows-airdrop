@@ -20,7 +20,7 @@ This experiment runs the link on a Wintun adapter instead of TAP. `tools/fetch-w
 
 The first session with the setting on makes Windows install the Wintun driver. Each session creates the `awdl1` adapter and removes it on stop; two firewall rules scoped to `awdl1` remain. Turning the setting off returns to `awdl0`.
 
-`awdl_link` takes `--wintun awdl1 --join N`: at most N segments per packet, 0 to 64, default 8. While it runs, a `join_limit=N` line in `%LOCALAPPDATA%\PulseIt\tune.txt` changes the limit within five seconds; 0 turns joining off but stays on Wintun, which separates the effect of joining from that of the adapter. The link log reports `join: limit= packets= segments=`.
+`awdl_link` takes `--wintun awdl1 --join N`: at most N segments per packet, 0 to 64, default 16. While it runs, a `join_limit=N` line in `%LOCALAPPDATA%\PulseIt\tune.txt` changes the limit within five seconds; 0 turns joining off but stays on Wintun, which separates the effect of joining from that of the adapter. The link log reports `join: limit= packets= segments=`.
 
 ## Python and desktop
 

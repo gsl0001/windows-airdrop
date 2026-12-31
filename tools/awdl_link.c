@@ -141,8 +141,10 @@ int main(int argc, char **argv) {
     unsigned data_rate = 54;
     const char *stop_file = NULL;
     const char *tap_name = NULL, *wintun_name = NULL;
-    /* A first guess: larger packets save ACKs, but the sender's TCP is clocked by them. */
-    int join = 8, join_set = 0, mac_set = 0;
+    /* Larger packets save ACKs, but the sender's TCP is clocked by them: on 2026-12-30/31
+     * 16 averaged 25.6 MB/s in 12 receives, 8 24.6 in six, 4 21.1 and 64 19.7 in three
+     * each, against 22.5 in 17 without joining. */
+    int join = 16, join_set = 0, mac_set = 0;
     struct ether_addr own_mac;
     if (argc < 4) goto usage;
     for (int i = 4; i < argc; i++) {
@@ -445,6 +447,6 @@ int main(int argc, char **argv) {
     awdl_netif_close(net.nif);
     return failed;
 usage:
-    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--no-tx-burst] [--rx-streams-1] [--no-follow] [--no-ack-amsdu] [--tap NAME | --wintun NAME [--mac MAC] [--join 0..64 (default 8)]] [--service-port PORT] [--stop-file PATH]\n");
+    fprintf(stderr, "usage: awdl_link <pipe> <6|36|44|149> <seconds 1..3600> [--probe|--listen] [--fixed [--match-channel]] [--data-rate 12|18|24|36|48|54 (default 54)] [--no-rx-aggregation] [--no-ack-merge] [--no-tx-burst] [--rx-streams-1] [--no-follow] [--no-ack-amsdu] [--tap NAME | --wintun NAME [--mac MAC] [--join 0..64 (default 16)]] [--service-port PORT] [--stop-file PATH]\n");
     return 2;
 }
