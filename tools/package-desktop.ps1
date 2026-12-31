@@ -21,6 +21,13 @@ $awdlMingw = Join-Path $env:USERPROFILE 'scoop\apps\mingw\current\bin'
 foreach ($awdlDll in @('libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
     Copy-Item -LiteralPath (Join-Path $awdlMingw $awdlDll) -Destination $awdlEngine
 }
+# Optional, from tools/fetch-wintun.ps1: without it the app does not offer joining received packets.
+$awdlWintun = Join-Path $awdlDeps 'wintun'
+$awdlHasWintun = Test-Path -LiteralPath (Join-Path $awdlWintun 'wintun.dll')
+if ($awdlHasWintun) {
+    Copy-Item -LiteralPath (Join-Path $awdlWintun 'wintun.dll') -Destination $awdlEngine
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'configure-awdl-firewall.ps1') -Destination $Destination
+}
 dotnet publish (Join-Path $awdlRepo 'tools\bleprobe\bleprobe.csproj') -c Release --self-contained false -o (Join-Path $awdlEngine 'bleprobe') --verbosity quiet
 if ($LASTEXITCODE) { throw 'Bluetooth helper build failed.' }
 $awdlScripts = Join-Path $Destination 'airdrop'
@@ -33,6 +40,7 @@ $awdlLicenses = Join-Path $Destination 'licenses'
 New-Item -ItemType Directory -Path $awdlLicenses -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $awdlRepo 'build\_deps\owl-src\COPYING') -Destination (Join-Path $awdlLicenses 'OWL-GPL-3.txt')
 Copy-Item -LiteralPath (Join-Path $awdlDeps 'devourer\LICENSE') -Destination (Join-Path $awdlLicenses 'devourer-GPL-2.txt')
+if ($awdlHasWintun) { Copy-Item -LiteralPath (Join-Path $awdlWintun 'LICENSE.txt') -Destination (Join-Path $awdlLicenses 'Wintun.txt') }
 foreach ($awdlLicenseName in @('COPYING3','COPYING3.LIB','COPYING.RUNTIME')) {
     Copy-Item -LiteralPath (Join-Path $awdlMingw "..\licenses\gcc\$awdlLicenseName") -Destination (Join-Path $awdlLicenses "GCC-$awdlLicenseName.txt")
 }
@@ -56,7 +64,10 @@ on this PC. It is not a portable installer for another PC. Keep the Python
 runtime and this folder in place. Sessions last up to one hour; Stop or close
 the window to release the adapter. Maximum one file of 1 GiB per send.
 
-No driver rebinding, driver installation, or firewall changes are performed.
+Packaging performs no driver rebinding, driver installation or firewall changes.
+If the experimental "Join received packets" setting is turned on, starting a
+session creates the temporary awdl1 adapter (Windows installs the Wintun driver
+for it) and two firewall rules scoped to it.
 The native link and devourer bridge stay separate executables. Dependencies
 and source workspace: $awdlRepo
 This is a local development bundle; public distribution still needs the

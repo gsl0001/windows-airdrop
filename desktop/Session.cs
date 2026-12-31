@@ -142,6 +142,7 @@ sealed class Session
             if (Models.Any(m => m.Model == profile["model"])) Model = profile["model"];
             CompatibleSending = profile.GetValueOrDefault("compatibleSending") == "true";
             MatchChannel = profile.GetValueOrDefault("matchChannel") == "true";
+            JoinReceived = JoinAvailable && profile.GetValueOrDefault("joinReceived") == "true";
         }
         catch (Exception e) when (e is IOException or JsonException or KeyNotFoundException or ArgumentException) { }
     }
@@ -311,6 +312,15 @@ sealed class Session
     public bool CompatibleSending { get; private set; }
     // Retune between 149 and 36 to follow where the phone actually spends its AWDL slots.
     public bool MatchChannel { get; private set; }
+    // Experimental: hand Windows several received TCP segments as one packet, so it sends fewer
+    // ACKs. The TAP adapter cannot take such packets, so the link then runs on a Wintun adapter,
+    // awdl1, under the same MAC. Offered only where wintun.dll was put beside the engine.
+    public bool JoinReceived { get; private set; }
+    public bool JoinAvailable => File.Exists(Engine("wintun.dll")) && File.Exists(FirewallScript);
+    string LinkAdapter => JoinReceived ? "awdl1" : "awdl0";
+    string FirewallScript => Path.Combine(Base, "configure-awdl-firewall.ps1");
+    public static string[] AdapterArgs(bool joinReceived, byte[] mac) =>
+        joinReceived ? ["--wintun", "awdl1", "--mac", string.Join(':', mac.Select(b => b.ToString("x2")))] : ["--tap", "awdl0"];
     static string ProfileFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PulseIt", "profile.json");
     // Profile saved before the rename from PulseDrop; read until the first save under the new name.
     static string LegacyProfileFile => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PulseDrop", "profile.json");
@@ -320,7 +330,7 @@ sealed class Session
         if (!Models.Any(m => m.Model == model)) throw new ArgumentException("Unknown device icon.");
         Name = CleanName(name); Model = model;
         Directory.CreateDirectory(Path.GetDirectoryName(ProfileFile)!);
-        File.WriteAllText(ProfileFile, JsonSerializer.Serialize(new Dictionary<string, string> { ["name"] = Name, ["model"] = Model, ["compatibleSending"] = CompatibleSending ? "true" : "false", ["matchChannel"] = MatchChannel ? "true" : "false" }));
+        File.WriteAllText(ProfileFile, JsonSerializer.Serialize(new Dictionary<string, string> { ["name"] = Name, ["model"] = Model, ["compatibleSending"] = CompatibleSending ? "true" : "false", ["matchChannel"] = MatchChannel ? "true" : "false", ["joinReceived"] = JoinReceived ? "true" : "false" }));
         Changed?.Invoke();
     }
 
@@ -348,6 +358,15 @@ sealed class Session
         catch { MatchChannel = previous; throw; }
     }
 
+    public void SetJoinReceived(bool enabled)
+    {
+        if (Running || Working) throw new InvalidOperationException("Stop receiving before changing radio settings.");
+        bool previous = JoinReceived;
+        JoinReceived = enabled;
+        try { SaveProfile(Name, Model); }
+        catch { JoinReceived = previous; throw; }
+    }
+
     public async Task StartAsync()
     {
         await gate.WaitAsync();
@@ -367,9 +386,10 @@ sealed class Session
                 throw new IOException("Another AWDL radio session is active. Stop that session first.");
             var adapter = NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(n => n.Name.Equals("awdl0", StringComparison.OrdinalIgnoreCase))
                 ?? throw new IOException("awdl0 is missing. Complete the TAP adapter setup first.");
-            (Address, Sid) = Identity(adapter.GetPhysicalAddress().GetAddressBytes());
+            var mac = adapter.GetPhysicalAddress().GetAddressBytes();
+            (Address, Sid) = Identity(mac);
             IfIndex = adapter.GetIPProperties().GetIPv6Properties()!.Index;
-            Diagnostic("session", new { version = typeof(Session).Assembly.GetName().Version?.ToString(), Address, IfIndex, MatchChannel, CompatibleSending, python = Python });
+            Diagnostic("session", new { version = typeof(Session).Assembly.GetName().Version?.ToString(), Address, IfIndex, MatchChannel, CompatibleSending, JoinReceived, python = Python });
             StartupStage("bridge pipe");
             stopFile = Path.Combine(LogDirectory, "stop.request");
             string pipe = @"\\.\pipe\pulseit-" + Guid.NewGuid().ToString("N");
@@ -387,20 +407,29 @@ sealed class Session
             }
             if (!available) throw new IOException("The radio bridge did not become ready.");
             StartupStage("radio initialization");
-            link = Launch(Engine("awdl_link.exe"), [pipe, "149", "3600", "--fixed", .. (MatchChannel ? new[] { "--match-channel" } : []), "--data-rate", CompatibleSending ? "12" : "54", "--tap", "awdl0", "--probe", "--service-port", "8771", "--stop-file", stopFile], "link", true);
+            link = Launch(Engine("awdl_link.exe"), [pipe, "149", "3600", "--fixed", .. (MatchChannel ? new[] { "--match-channel" } : []), "--data-rate", CompatibleSending ? "12" : "54", .. AdapterArgs(JoinReceived, mac), "--probe", "--service-port", "8771", "--stop-file", stopFile], "link", true);
             await AwaitReadyAsync(linkReady.Task, link, startupStage, TimeSpan.FromSeconds(55), cancel.Token);
-            StartupStage("TAP IPv6 address");
+            StartupStage(LinkAdapter + " IPv6 address");
             bool addressReady = false;
             for (int i = 0; i < 200; i++)
             {
                 cancel.Token.ThrowIfCancellationRequested();
                 if (link.HasExited) throw new IOException("Could not open the USB adapter. Make sure the TP-Link is plugged in and bound to WinUSB.");
-                adapter = NetworkInterface.GetAllNetworkInterfaces().Single(n => n.Name.Equals("awdl0", StringComparison.OrdinalIgnoreCase));
-                if (adapter.OperationalStatus == OperationalStatus.Up && adapter.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString().Split('%')[0] == Address && a.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred))
+                adapter = NetworkInterface.GetAllNetworkInterfaces().SingleOrDefault(n => n.Name.Equals(LinkAdapter, StringComparison.OrdinalIgnoreCase));
+                if (adapter != null && adapter.OperationalStatus == OperationalStatus.Up && adapter.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString().Split('%')[0] == Address && a.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred))
                 { addressReady = true; break; }
                 await Task.Delay(100, cancel.Token);
             }
-            if (!addressReady) throw new IOException("awdl0 did not obtain its IPv6 address.");
+            if (!addressReady) throw new IOException(LinkAdapter + " did not obtain its IPv6 address.");
+            if (JoinReceived)
+            {
+                IfIndex = adapter!.GetIPProperties().GetIPv6Properties()!.Index;
+                // Windows can scope a rule only to an adapter that exists, and awdl1 lives as long as the link.
+                StartupStage("awdl1 firewall rules");
+                var firewall = Launch("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", FirewallScript, "-PythonExe", Python, "-RulePrefix", "PulseIt", "-InterfaceAlias", "awdl1"], "firewall");
+                await firewall.WaitForExitAsync(cancel.Token).WaitAsync(TimeSpan.FromSeconds(30), cancel.Token);
+                if (firewall.ExitCode != 0) throw new IOException("Could not allow AirDrop through the firewall on awdl1.");
+            }
             SetStatus("Starting the receiver...");
             StartupStage("HTTPS receiver");
             var receiver = this.receiver = Launch(Python, [.. PythonFlags, Script("service.py"), .. Common(), .. Profile(), "--seconds", "3600", "--ui-consent"], "receiver", true, input: true);

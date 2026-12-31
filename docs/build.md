@@ -14,6 +14,14 @@ ctest --test-dir build --output-on-failure
 
 CMake fetches pinned OWL, omdrop-owl and GoogleTest revisions. Local `win-*.patch` files apply after the pinned omdrop-owl series. The TAP round-trip test skips without an installed TAP adapter and administrator access; the timing benchmark is opt-in. A skip is not hardware acceptance.
 
+## Optional: joining received packets
+
+This experiment runs the link on a Wintun adapter instead of TAP. `tools/fetch-wintun.ps1` downloads Wintun 0.14.1 from wintun.net into `../deps/wintun` and checks its hash and signature. `tools/package-desktop.ps1` then includes it, and the app's settings menu shows **Join received packets (experimental)**, off by default. The release installer does not include it.
+
+The first session with the setting on makes Windows install the Wintun driver. Each session creates the `awdl1` adapter and removes it on stop; two firewall rules scoped to `awdl1` remain. Turning the setting off returns to `awdl0`.
+
+`awdl_link` takes `--wintun awdl1 --join N`: at most N segments per packet, 0 to 64, default 16. While it runs, a `join_limit=N` line in `%LOCALAPPDATA%\PulseIt\tune.txt` changes the limit within five seconds; 0 turns joining off but stays on Wintun, which separates the effect of joining from that of the adapter. The link log reports `join: limit= packets= segments=`.
+
 ## Python and desktop
 
 In PowerShell at the repository root:

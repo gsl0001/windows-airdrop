@@ -27,6 +27,8 @@ static class Checks
                 Directory.Delete(blockedLog);
             } finally { Directory.Delete(logs); }
             Assert(Session.Identity(Convert.FromHexString("00FF8F35EA6E")).Address == "fe80::2ff:8fff:fe35:ea6e", "TAP identity");
+            Assert(Session.AdapterArgs(false, [2, 0, 0, 0, 0, 10]).SequenceEqual(["--tap", "awdl0"]), "TAP adapter unless joining is on");
+            Assert(Session.AdapterArgs(true, [2, 0, 0, 0, 0, 10]).SequenceEqual(["--wintun", "awdl1", "--mac", "02:00:00:00:00:0a"]), "Wintun adapter keeps our MAC");
             Assert(Session.PeerAddress("peer added da:2e:a6:70:d2:7 name=phone device_class=2 version=0xa0 valid=1") == "fe80::d82e:a6ff:fe70:d207", "single-digit MAC parsing");
             Assert(Session.PeerAddress("peer added broken name=x") == null, "malformed peer");
             Assert(Session.PeerAddress("peer removed da:2e:a6:70:d2:7 name=x") == null, "removed peer");
